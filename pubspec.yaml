@@ -1,0 +1,29 @@
+name: ipa_auto_sign
+description: "IPA Auto Sign - On-device iOS IPA sideloader and 7-day auto-resigner."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.7.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  ffi: ^2.1.3
+  file_picker: ^8.3.1
+  path_provider: ^2.1.5
+  flutter_secure_storage: ^9.2.4
+  flutter_local_notifications: ^18.0.1
+  shared_preferences: ^2.5.2
+  timezone: ^0.10.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/app_icon.png

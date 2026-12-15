@@ -12,6 +12,7 @@ use idevice::{
         opcode::{AfcFopenMode, LinkType},
     },
     installation_proxy::InstallationProxyClient,
+    misagent::MisagentClient,
     provider::TcpProvider,
 };
 use isideload::SideloadError;
@@ -40,8 +41,8 @@ use crate::ipa::{
     package_app_bundle_to_ipa, parse_mobileprovision, read_app_info_dict,
 };
 use crate::models::{
-    CoreError, InstalledDevIdentity, OperationProgress, RefreshFailure, RefreshSummary,
-    SELF_APP_ID, SelfAppSyncResult, TrackedApp,
+    CoreError, InstalledDevIdentity, OperationProgress, ProvisioningProfileInfo, RefreshFailure,
+    RefreshSummary, SELF_APP_ID, SelfAppSyncResult, TrackedApp,
 };
 use crate::storage::StorageLayout;
 
@@ -79,6 +80,18 @@ pub struct SignInstallParams {
     pub data_dir: PathBuf,
     pub ipa_source_path: PathBuf,
     pub existing_app_id: Option<String>,
+    pub preferred_bundle_id: Option<String>,
+    pub email: String,
+    pub spd_base64: String,
+    pub password: Option<String>,
+    pub vpn_ip: String,
+    pub anisette_url: String,
+    pub reuse_main_extensions: bool,
+}
+
+pub struct RefreshAppParams {
+    pub data_dir: PathBuf,
+    pub app_id: String,
     pub email: String,
     pub spd_base64: String,
     pub password: Option<String>,
@@ -282,6 +295,7 @@ async fn resolve_target_bundle_id(
     dev_session: &mut DeveloperSession,
     team: &DeveloperTeam,
     orig_bundle_id: &str,
+    preferred_bundle_id: Option<&str>,
     app_name: &str,
 ) -> Result<String, CoreError> {
     let listed = dev_session
@@ -294,6 +308,13 @@ async fn resolve_target_bundle_id(
         .iter()
         .map(|id| id.identifier.as_str())
         .collect();
+
+    if let Some(pref) = preferred_bundle_id.filter(|s| !s.is_empty()) {
+        let team_suffix = format!(".{}", team.team_id);
+        if owned_ids.contains(pref) || pref.ends_with(&team_suffix) {
+            return Ok(pref.to_string());
+        }
+    }
 
     match decide_target_bundle_id(orig_bundle_id, &team.team_id, &owned_ids) {
         BundleIdDecision::UseDirect(id) => Ok(id),
@@ -336,6 +357,7 @@ async fn sign_ipa_bundle(
     dev_session: &mut DeveloperSession,
     team: &DeveloperTeam,
     reuse_main_extensions: bool,
+    preferred_bundle_id: Option<&str>,
     device_udid: &str,
     op_name: &str,
     app_id: &str,
@@ -368,8 +390,14 @@ async fn sign_ipa_bundle(
         .main_app_name()
         .map_err(|e| CoreError::new(format!("Không đọc được tên ứng dụng IPA: {e}")))?;
 
-    let target_bundle_id =
-        resolve_target_bundle_id(dev_session, team, &orig_bundle_id, &main_app_name).await?;
+    let target_bundle_id = resolve_target_bundle_id(
+        dev_session,
+        team,
+        &orig_bundle_id,
+        preferred_bundle_id,
+        &main_app_name,
+    )
+    .await?;
     if target_bundle_id != orig_bundle_id {
         app.update_bundle_id(&orig_bundle_id, &target_bundle_id)
             .map_err(|e| CoreError::new(format!("Lỗi cập nhật Bundle ID: {e}")))?;
@@ -718,6 +746,7 @@ async fn install_or_refresh_inner(
                 &mut dev_session,
                 &team,
                 params.reuse_main_extensions,
+                params.preferred_bundle_id.as_deref(),
                 &device_info.udid,
                 op_name,
                 &app_id,
@@ -1084,13 +1113,48 @@ pub fn sync_self_app(data_dir: &Path, bundle_path: &Path) -> Result<SelfAppSyncR
         format!("Apple Development: {} ({})", profile.team_name, profile.team_id)
     });
 
+    let preserve_existing_renewal = existing_self.as_ref().is_some_and(|existing| {
+        existing.signed_bundle_id == current_bundle_id
+            && existing.team_id == profile.team_id
+            && existing.expires_at_epoch > profile.expires_at_epoch
+    });
+
+    let effective_signed_at = if preserve_existing_renewal {
+        existing_self
+            .as_ref()
+            .map(|a| a.signed_at_epoch)
+            .unwrap_or(profile.created_at_epoch)
+    } else if profile.created_at_epoch > 0 {
+        profile.created_at_epoch
+    } else {
+        now_epoch()
+    };
+
+    let effective_expires_at = if preserve_existing_renewal {
+        existing_self
+            .as_ref()
+            .map(|a| a.expires_at_epoch)
+            .unwrap_or(profile.expires_at_epoch)
+    } else {
+        profile.expires_at_epoch
+    };
+
+    let effective_profile_uuid = if preserve_existing_renewal {
+        existing_self
+            .as_ref()
+            .and_then(|a| a.profile_uuid.clone())
+            .unwrap_or_else(|| profile.uuid.clone())
+    } else {
+        profile.uuid.clone()
+    };
+
     let installed_identity = InstalledDevIdentity {
         account_label,
         email: profile.detected_email.clone(),
         team_id: profile.team_id.clone(),
         team_name: profile.team_name.clone(),
         certificate_tag: profile.certificate_tag.clone(),
-        expires_at_epoch: profile.expires_at_epoch,
+        expires_at_epoch: effective_expires_at,
     };
 
     let team_suffix = format!(".{}", profile.team_id);
@@ -1118,14 +1182,10 @@ pub fn sync_self_app(data_dir: &Path, bundle_path: &Path) -> Result<SelfAppSyncR
         version,
         ipa_path: self_ipa_path.to_string_lossy().to_string(),
         icon_path,
-        signed_at_epoch: if profile.created_at_epoch > 0 {
-            profile.created_at_epoch
-        } else {
-            now_epoch()
-        },
-        expires_at_epoch: profile.expires_at_epoch,
+        signed_at_epoch: effective_signed_at,
+        expires_at_epoch: effective_expires_at,
         team_id: profile.team_id,
-        profile_uuid: Some(profile.uuid),
+        profile_uuid: Some(effective_profile_uuid),
         auto_refresh_enabled: existing_self
             .as_ref()
             .map(|a| a.auto_refresh_enabled)
@@ -1140,6 +1200,448 @@ pub fn sync_self_app(data_dir: &Path, bundle_path: &Path) -> Result<SelfAppSyncR
         self_app: Some(tracked),
         installed_identity: Some(installed_identity),
     })
+}
+
+fn profiles_share_signing_cert(
+    device_profiles: &[ProvisioningProfileInfo],
+    tracked: &TrackedApp,
+    new_profile: &ProvisioningProfileInfo,
+) -> bool {
+    if new_profile.developer_cert_sha256.is_empty() {
+        return false;
+    }
+
+    let bundle_id = if !tracked.signed_bundle_id.is_empty() {
+        &tracked.signed_bundle_id
+    } else {
+        &tracked.original_bundle_id
+    };
+
+    let matching: Vec<&ProvisioningProfileInfo> = device_profiles
+        .iter()
+        .filter(|p| {
+            p.bundle_id_suffix == *bundle_id
+                || (!tracked.original_bundle_id.is_empty()
+                    && p.bundle_id_suffix == tracked.original_bundle_id)
+        })
+        .collect();
+
+    let current = tracked
+        .profile_uuid
+        .as_deref()
+        .and_then(|uuid| matching.iter().copied().find(|p| p.uuid == uuid))
+        .or_else(|| matching.into_iter().max_by_key(|p| p.expires_at_epoch));
+
+    let Some(current) = current else {
+        return true;
+    };
+
+    if current.developer_cert_sha256.is_empty() {
+        return true;
+    }
+
+    current
+        .developer_cert_sha256
+        .iter()
+        .any(|sha| new_profile.developer_cert_sha256.contains(sha))
+}
+
+enum ProfileRenewOutcome {
+    Renewed(TrackedApp),
+    NeedsFullResign(String),
+}
+
+async fn misagent_install_with_retry(
+    misagent: &mut MisagentClient,
+    provider: &TcpProvider,
+    profile_bytes: Vec<u8>,
+) -> Result<(), CoreError> {
+    match misagent.install(profile_bytes.clone()).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let reconnected = tokio::time::timeout(
+                Duration::from_secs(10),
+                MisagentClient::connect(provider),
+            )
+            .await
+            .map_err(|_| {
+                CoreError::with_code(
+                    "VPN_TIMEOUT",
+                    "Hết thời gian kết nối lại misagent qua Loopback VPN.",
+                )
+            })?
+            .map_err(|e| {
+                CoreError::new(format!(
+                    "Lỗi kết nối lại misagent trên thiết bị: {}",
+                    format_idevice_error(&e)
+                ))
+            })?;
+            *misagent = reconnected;
+            misagent.install(profile_bytes).await.map_err(|e| {
+                CoreError::new(format!(
+                    "Lỗi cài đặt Provisioning Profile qua misagent: {}",
+                    format_idevice_error(&e)
+                ))
+            })
+        }
+    }
+}
+
+/// Renews the app's 7-day Provisioning Profile in-place via `com.apple.misagent` without calling
+/// `installation_proxy`, avoiding process termination (self-app restart) and full IPA reinstalls.
+async fn try_renew_profile_via_misagent(
+    layout: &StorageLayout,
+    app: &TrackedApp,
+    provider: &TcpProvider,
+    device_udid: &str,
+    dev_session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+) -> Result<ProfileRenewOutcome, CoreError> {
+    if !app.team_id.is_empty() && app.team_id != team.team_id {
+        return Ok(ProfileRenewOutcome::NeedsFullResign(
+            "Ứng dụng được ký bằng Apple Team khác".to_string(),
+        ));
+    }
+
+    let target_bundle_id = if !app.signed_bundle_id.is_empty() {
+        app.signed_bundle_id.clone()
+    } else {
+        app.original_bundle_id.clone()
+    };
+
+    update_progress(
+        true,
+        "refresh",
+        Some(&app.id),
+        "Đang tải Provisioning Profile mới từ Apple...",
+        0.32,
+    );
+
+    let listed = dev_session
+        .list_app_ids(team, None)
+        .await
+        .map_err(|e| CoreError::new(format!("Không lấy được danh sách App ID: {e}")))?;
+
+    let portal_app_id = match listed
+        .app_ids
+        .iter()
+        .find(|id| id.identifier == target_bundle_id)
+        .cloned()
+    {
+        Some(found) => found,
+        None => {
+            if !target_bundle_id.contains('_')
+                && listed.available_quantity.is_none_or(|avail| avail > 0)
+            {
+                match dev_session
+                    .add_app_id(team, &app.name, &target_bundle_id, None)
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(_) => {
+                        return Ok(ProfileRenewOutcome::NeedsFullResign(format!(
+                            "Chưa có App ID {target_bundle_id} trên tài khoản Apple"
+                        )));
+                    }
+                }
+            } else {
+                return Ok(ProfileRenewOutcome::NeedsFullResign(format!(
+                    "Chưa có App ID {target_bundle_id} trên tài khoản Apple"
+                )));
+            }
+        }
+    };
+
+    let main_profile = dev_session
+        .download_team_provisioning_profile(team, &portal_app_id, None)
+        .await
+        .map_err(|e| CoreError::new(format!("Lỗi tải Provisioning Profile: {e}")))?;
+    let main_raw = main_profile.encoded_profile.as_ref();
+    let new_profile = parse_mobileprovision(main_raw).map_err(CoreError::new)?;
+
+    if new_profile.expires_at_epoch <= now_epoch() {
+        return Ok(ProfileRenewOutcome::NeedsFullResign(
+            "Provisioning Profile tải về đã hết hạn".to_string(),
+        ));
+    }
+
+    let device_authorized = new_profile.provisions_all_devices
+        || new_profile
+            .provisioned_devices
+            .iter()
+            .any(|udid| udid.eq_ignore_ascii_case(device_udid));
+    if !device_authorized {
+        return Ok(ProfileRenewOutcome::NeedsFullResign(
+            "Provisioning Profile chưa bao gồm UDID thiết bị hiện tại".to_string(),
+        ));
+    }
+
+    update_progress(
+        true,
+        "refresh",
+        Some(&app.id),
+        "Đang kiểm tra profile hiện có trên iPhone...",
+        0.52,
+    );
+
+    let _heartbeat = start_heartbeat(provider).await?;
+    let mut misagent = tokio::time::timeout(
+        Duration::from_secs(10),
+        MisagentClient::connect(provider),
+    )
+    .await
+    .map_err(|_| {
+        CoreError::with_code(
+            "VPN_TIMEOUT",
+            "Hết thời gian kết nối misagent qua Loopback VPN.",
+        )
+    })?
+    .map_err(|e| {
+        CoreError::with_code(
+            "VPN_UNREACHABLE",
+            format!(
+                "Không kết nối được misagent qua VPN ({}). Hãy bật StosVPN / LocalDevVPN.",
+                format_idevice_error(&e)
+            ),
+        )
+    })?;
+
+    let existing_raw = tokio::time::timeout(Duration::from_secs(10), misagent.copy_all())
+        .await
+        .map_err(|_| {
+            CoreError::with_code(
+                "VPN_TIMEOUT",
+                "Hết thời gian đọc danh sách profile từ iPhone.",
+            )
+        })?
+        .map_err(|e| {
+            CoreError::new(format!(
+                "Không đọc được provisioning profiles từ thiết bị: {}",
+                format_idevice_error(&e)
+            ))
+        })?;
+
+    let device_profiles: Vec<ProvisioningProfileInfo> = existing_raw
+        .into_iter()
+        .filter_map(|raw| parse_mobileprovision(&raw).ok())
+        .collect();
+
+    if !profiles_share_signing_cert(&device_profiles, app, &new_profile) {
+        return Ok(ProfileRenewOutcome::NeedsFullResign(
+            "Chứng chỉ ký cũ đã bị thu hồi hoặc không khớp".to_string(),
+        ));
+    }
+
+    let ext_prefix = format!("{target_bundle_id}.");
+    let mut ext_profiles_to_install: Vec<Vec<u8>> = Vec::new();
+    for installed_ext in device_profiles
+        .iter()
+        .filter(|p| p.team_id == team.team_id && p.bundle_id_suffix.starts_with(&ext_prefix))
+    {
+        if let Some(ext_app_id) = listed
+            .app_ids
+            .iter()
+            .find(|id| id.identifier == installed_ext.bundle_id_suffix)
+        {
+            if let Ok(ext_profile) = dev_session
+                .download_team_provisioning_profile(team, ext_app_id, None)
+                .await
+            {
+                ext_profiles_to_install.push(ext_profile.encoded_profile.as_ref().to_vec());
+            }
+        }
+    }
+
+    update_progress(
+        true,
+        "refresh",
+        Some(&app.id),
+        "Đang cập nhật Provisioning Profile qua misagent...",
+        0.72,
+    );
+
+    misagent_install_with_retry(&mut misagent, provider, main_raw.to_vec()).await?;
+    for ext_bytes in ext_profiles_to_install {
+        let _ = misagent_install_with_retry(&mut misagent, provider, ext_bytes).await;
+    }
+
+    // Best-effort cleanup of superseded profiles for the same App ID so old expired entries
+    // do not clutter device profile storage.
+    for old_profile in device_profiles.iter().filter(|p| {
+        p.application_identifier == new_profile.application_identifier
+            && p.uuid != new_profile.uuid
+    }) {
+        let _ = misagent.remove(&old_profile.uuid).await;
+    }
+
+    let updated = TrackedApp {
+        id: app.id.clone(),
+        name: app.name.clone(),
+        original_bundle_id: app.original_bundle_id.clone(),
+        signed_bundle_id: target_bundle_id,
+        version: app.version.clone(),
+        ipa_path: app.ipa_path.clone(),
+        icon_path: app.icon_path.clone(),
+        signed_at_epoch: if new_profile.created_at_epoch > 0 {
+            new_profile.created_at_epoch
+        } else {
+            now_epoch()
+        },
+        expires_at_epoch: new_profile.expires_at_epoch,
+        team_id: team.team_id.clone(),
+        profile_uuid: Some(new_profile.uuid),
+        auto_refresh_enabled: app.auto_refresh_enabled,
+        is_self_app: app.is_self_app,
+        last_error: None,
+    };
+
+    layout.upsert_app(updated.clone()).map_err(CoreError::new)?;
+    Ok(ProfileRenewOutcome::Renewed(updated))
+}
+
+pub async fn refresh_tracked_app(
+    params: RefreshAppParams,
+    cached_session: Option<DeveloperSession>,
+) -> Result<TrackedApp, CoreError> {
+    let target_id = params.app_id.clone();
+    let data_dir = params.data_dir.clone();
+    update_progress(
+        true,
+        "refresh",
+        Some(&target_id),
+        "Đang kết nối Loopback VPN...",
+        0.05,
+    );
+
+    let result = refresh_tracked_app_inner(params, cached_session).await;
+    match &result {
+        Ok(_) => update_progress(false, "refresh", Some(&target_id), "Hoàn tất", 1.0),
+        Err(err) => {
+            update_progress(false, "refresh", Some(&target_id), "Thất bại", 0.0);
+            if let Ok(layout) = StorageLayout::new(&data_dir) {
+                let _ = layout.set_app_error(&target_id, Some(err.message.clone()));
+            }
+        }
+    }
+    result
+}
+
+async fn refresh_tracked_app_inner(
+    params: RefreshAppParams,
+    cached_session: Option<DeveloperSession>,
+) -> Result<TrackedApp, CoreError> {
+    let layout = StorageLayout::new(&params.data_dir).map_err(CoreError::new)?;
+    let apps = layout.load_apps().map_err(CoreError::new)?;
+    let app = apps
+        .into_iter()
+        .find(|a| a.id == params.app_id)
+        .ok_or_else(|| CoreError::new("Không tìm thấy ứng dụng cần gia hạn"))?;
+
+    let has_credentials = !params.email.trim().is_empty()
+        && (!params.spd_base64.trim().is_empty()
+            || params.password.as_deref().is_some_and(|p| !p.is_empty()));
+    if !has_credentials {
+        return Err(CoreError::with_code(
+            "AUTH_REQUIRED",
+            "Vui lòng đăng nhập Apple ID để gia hạn chữ ký.",
+        ));
+    }
+
+    let provider = build_tcp_provider(&params.data_dir, &params.vpn_ip)?;
+    let device_info = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        IdeviceInfo::from_device(&provider),
+    )
+    .await
+    .map_err(|_| {
+        CoreError::with_code(
+            "VPN_TIMEOUT",
+            "Không thể kết nối tới iPhone qua Loopback VPN. Hãy bật StosVPN / LocalDevVPN rồi thử lại.",
+        )
+    })?
+    .map_err(|e| {
+        CoreError::with_code(
+            "VPN_UNREACHABLE",
+            format!("Lỗi kết nối lockdownd ({e}). Hãy kiểm tra VPN & Pairing File."),
+        )
+    })?;
+
+    update_progress(
+        true,
+        "refresh",
+        Some(&app.id),
+        "Đang xác thực Apple Developer...",
+        0.15,
+    );
+
+    let mut dev_session = match cached_session {
+        Some(s) => s,
+        None => {
+            restore_developer_session(
+                &params.email,
+                &params.spd_base64,
+                params.password.as_deref(),
+                &params.data_dir,
+                &params.anisette_url,
+            )
+            .await?
+        }
+    };
+
+    let team = dev_session
+        .list_teams()
+        .await
+        .map_err(|e| CoreError::new(format!("Không lấy được Developer Team: {e}")))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::new("Tài khoản Apple không có Developer Team khả dụng."))?;
+
+    dev_session
+        .ensure_device_registered(&team, &device_info.name, &device_info.udid, None)
+        .await
+        .map_err(|e| CoreError::new(format!("Không thể đăng ký UDID thiết bị: {e}")))?;
+
+    match try_renew_profile_via_misagent(
+        &layout,
+        &app,
+        &provider,
+        &device_info.udid,
+        &mut dev_session,
+        &team,
+    )
+    .await?
+    {
+        ProfileRenewOutcome::Renewed(updated) => Ok(updated),
+        ProfileRenewOutcome::NeedsFullResign(reason) => {
+            let Some(resolved_ipa) = layout.resolve_ipa_path(&app.id, &app.ipa_path) else {
+                return Err(CoreError::with_code(
+                    "IPA_MISSING",
+                    format!(
+                        "Không thể gia hạn nhanh profile ({reason}) và không tìm thấy file IPA lưu trữ gốc. Hãy cài lại file IPA."
+                    ),
+                ));
+            };
+
+            let fallback_params = SignInstallParams {
+                data_dir: params.data_dir,
+                ipa_source_path: resolved_ipa,
+                existing_app_id: Some(app.id),
+                preferred_bundle_id: if app.signed_bundle_id.is_empty() {
+                    None
+                } else {
+                    Some(app.signed_bundle_id)
+                },
+                email: params.email,
+                spd_base64: params.spd_base64,
+                password: params.password,
+                vpn_ip: params.vpn_ip,
+                anisette_url: params.anisette_url,
+                reuse_main_extensions: params.reuse_main_extensions,
+            };
+            install_or_refresh_ipa(fallback_params, Some(dev_session)).await
+        }
+    }
 }
 
 pub async fn refresh_all_expiring(
@@ -1176,7 +1678,7 @@ pub async fn refresh_all_expiring(
         return Ok(summary);
     }
 
-    // Refresh external apps first so self-app upgrade/restart happens last.
+    // Refresh external apps first so if self-app ever hits a full-resign fallback it runs last.
     due_apps.sort_by_key(|a| a.is_self_app);
 
     // Share one restored DeveloperSession across the batch to minimize Apple GSA hits.
@@ -1190,23 +1692,9 @@ pub async fn refresh_all_expiring(
     .await?;
 
     for app in due_apps {
-        let ipa_path = PathBuf::from(&app.ipa_path);
-        if !ipa_path.exists() {
-            let msg = "Không tìm thấy file IPA lưu trữ để tự gia hạn".to_string();
-            let _ = layout.set_app_error(&app.id, Some(msg.clone()));
-            summary.failed.push(RefreshFailure {
-                app_id: app.id,
-                app_name: app.name,
-                error: msg,
-                error_code: Some("IPA_MISSING".to_string()),
-            });
-            continue;
-        }
-
-        let params = SignInstallParams {
+        let params = RefreshAppParams {
             data_dir: data_dir.clone(),
-            ipa_source_path: ipa_path,
-            existing_app_id: Some(app.id.clone()),
+            app_id: app.id.clone(),
             email: email.clone(),
             spd_base64: spd_base64.clone(),
             password: password.clone(),
@@ -1215,10 +1703,9 @@ pub async fn refresh_all_expiring(
             reuse_main_extensions,
         };
 
-        match install_or_refresh_ipa(params, Some(shared_session.clone())).await {
+        match refresh_tracked_app(params, Some(shared_session.clone())).await {
             Ok(updated) => summary.refreshed_ids.push(updated.id),
             Err(err) => {
-                let _ = layout.set_app_error(&app.id, Some(err.message.clone()));
                 summary.failed.push(RefreshFailure {
                     app_id: app.id,
                     app_name: app.name,
@@ -1375,5 +1862,104 @@ mod tests {
             decide_target_bundle_id("com.ndk.brandnew", "TEAM99", &owned),
             BundleIdDecision::TryClaimOriginal
         );
+    }
+
+    #[test]
+    fn sync_self_app_preserves_newer_misagent_expiry() {
+        let temp_dir = std::env::temp_dir().join(format!("self_preserve_{}", uuid::Uuid::new_v4()));
+        let data_dir = temp_dir.join("data");
+        let bundle_dir = temp_dir.join("Runner.app");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+
+        let info = plist::plist!({
+            "CFBundleDisplayName": "IPA Auto Sign",
+            "CFBundleIdentifier": "com.ndk.ipa_auto_sign.JQ6JM9Z53G",
+            "CFBundleShortVersionString": "1.0.0",
+        });
+        let mut info_bytes = Vec::new();
+        info.to_writer_binary(&mut info_bytes).unwrap();
+        std::fs::write(bundle_dir.join("Info.plist"), info_bytes).unwrap();
+        std::fs::write(bundle_dir.join("Runner"), b"macho-binary").unwrap();
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CreationDate</key><date>2026-11-25T00:00:00Z</date>
+    <key>ExpirationDate</key><date>2026-12-02T00:00:00Z</date>
+    <key>Name</key><string>iOS Team Provisioning Profile: com.ndk.ipa_auto_sign</string>
+    <key>TeamIdentifier</key><array><string>JQ6JM9Z53G</string></array>
+    <key>TeamName</key><string>Ngo Doan</string>
+    <key>UUID</key><string>11111111-1111-1111-1111-111111111111</string>
+    <key>Entitlements</key>
+    <dict><key>application-identifier</key><string>JQ6JM9Z53G.com.ndk.ipa_auto_sign.JQ6JM9Z53G</string></dict>
+</dict>
+</plist>"#;
+        std::fs::write(bundle_dir.join("embedded.mobileprovision"), xml.as_bytes()).unwrap();
+
+        let first = sync_self_app(&data_dir, &bundle_dir).unwrap();
+        let mut renewed = first.self_app.unwrap();
+        let embedded_exp = renewed.expires_at_epoch;
+        let newer_exp = embedded_exp + 5 * 86_400;
+        renewed.expires_at_epoch = newer_exp;
+        renewed.signed_at_epoch = newer_exp - 7 * 86_400;
+        renewed.profile_uuid = Some("22222222-2222-2222-2222-222222222222".to_string());
+        StorageLayout::new(&data_dir).unwrap().upsert_app(renewed).unwrap();
+
+        let second = sync_self_app(&data_dir, &bundle_dir).unwrap();
+        let after = second.self_app.unwrap();
+        assert_eq!(after.expires_at_epoch, newer_exp);
+        assert_eq!(
+            after.profile_uuid.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+        assert_eq!(second.installed_identity.unwrap().expires_at_epoch, newer_exp);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn profiles_share_signing_cert_detects_overlap_and_revocation() {
+        let tracked = TrackedApp {
+            id: "app-1".into(),
+            name: "Demo".into(),
+            original_bundle_id: "com.example.demo".into(),
+            signed_bundle_id: "com.example.demo.TEAM1".into(),
+            version: "1.0".into(),
+            ipa_path: String::new(),
+            icon_path: None,
+            signed_at_epoch: 100,
+            expires_at_epoch: 700,
+            team_id: "TEAM1".into(),
+            profile_uuid: Some("uuid-old".into()),
+            auto_refresh_enabled: true,
+            is_self_app: false,
+            last_error: None,
+        };
+
+        let make_profile = |uuid: &str, certs: Vec<&str>| ProvisioningProfileInfo {
+            uuid: uuid.into(),
+            name: "Profile".into(),
+            team_id: "TEAM1".into(),
+            team_name: "Personal Team".into(),
+            app_id_name: "Demo".into(),
+            application_identifier: "TEAM1.com.example.demo.TEAM1".into(),
+            bundle_id_suffix: "com.example.demo.TEAM1".into(),
+            developer_cert_cn: None,
+            detected_email: None,
+            certificate_tag: None,
+            created_at_epoch: 100,
+            expires_at_epoch: 700,
+            provisioned_devices: vec![],
+            provisions_all_devices: false,
+            developer_cert_sha256: certs.into_iter().map(ToString::to_string).collect(),
+        };
+
+        let installed_match = make_profile("uuid-old", vec!["sha-a", "sha-b"]);
+        let new_overlapping = make_profile("uuid-new", vec!["sha-b", "sha-c"]);
+        let new_disjoint = make_profile("uuid-new", vec!["sha-z"]);
+
+        assert!(profiles_share_signing_cert(&[installed_match.clone()], &tracked, &new_overlapping));
+        assert!(!profiles_share_signing_cert(&[installed_match], &tracked, &new_disjoint));
+        assert!(profiles_share_signing_cert(&[], &tracked, &new_overlapping));
     }
 }

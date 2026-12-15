@@ -11,9 +11,12 @@
 - **Đăng nhập Apple ID & 2FA hoàn chỉnh**: Hỗ trợ xác thực Apple GrandSlam (GSA) qua Anisette v3 (`https://ani.iloader.app` hoặc `https://ani.sidestore.io`), xác thực 2 lớp (Trusted Device / SMS / Resend), lưu phiên đăng nhập (`SPD`) an toàn trong **iOS Keychain** (`KeychainAccessibility.first_unlock`).
 - **Sao lưu & khôi phục tài khoản (`.ipasignaccount`)**: Xuất/nhập trọn gói phiên Apple ID, trạng thái Anisette, private key ký IPA và (tùy chọn) Pairing File để chuyển máy hoặc đăng nhập lại **không cần nhập mật khẩu / 2FA**. Hỗ trợ bảo vệ bằng mật khẩu với **AES-256-GCM + PBKDF2-HMAC-SHA256**.
 - **Ký & cài đặt `.ipa` trực tiếp trên iPhone**: Đọc metadata & giải mã icon (kể cả định dạng Apple `CgBI` PNG) trực tiếp trong ZIP không giải nén ra ổ đĩa; ký chữ ký số & Provisioning Profile 7 ngày; cài đặt qua **Loopback VPN** (`StosVPN` / `LocalDevVPN`, mặc định `10.7.0.1:62078`) bằng `AFC` + `InstallationProxy` kèm **Pairing File** (`.mobiledevicepairing`).
-- **Tự phát hiện & tự gia hạn chính IPA Auto Sign**: Tự đọc `Info.plist` và `embedded.mobileprovision` của live bundle đang chạy (`self-ipa-auto-sign`), đóng gói ngược thành `.ipa` sạch (tự loại `_CodeSignature`, `SC_Info`, `embedded.mobileprovision` và strip suffix `.TEAM_ID`) để tự gia hạn chính nó mà không cần giữ file IPA gốc từ ngoài.
-- **Theo dõi & gia hạn 1 chạm**: Đếm ngược hạn chứng chỉ 7 ngày với trạng thái trực quan (**Xanh** > 3 ngày, **Vàng** ≤ 3 ngày, **Đỏ** < 24 giờ), chạm badge để gia hạn ngay từng app hoặc bấm **Gia hạn tất cả**; hỗ trợ đồng bộ hạn thực tế trực tiếp từ `misagent` trên thiết bị.
-- **Tự động gia hạn nền & Nhắc hạn**: Lập lịch `BGAppRefreshTask` / `BGProcessingTask` khi ứng dụng tiến vào ngưỡng (1–3 ngày trước hạn), gửi Local Notification nhắc trước ngưỡng và cảnh báo khẩn trước 12 giờ, kèm tích hợp **iOS Shortcuts Automation** qua URL Scheme (`ipaautosign://refresh-all`, `ipaautosign://refresh?bundleId=<id>`).
+- **Gia hạn tại chỗ siêu nhanh qua `misagent` (không restart, không cần cài lại `.ipa`)**:
+  - **Với chính `IPA Auto Sign` (`self-ipa-auto-sign`)**: Gia hạn chứng chỉ/Provisioning Profile 7 ngày trực tiếp qua `com.apple.misagent` mà **không** chạy `InstallationProxy`, giúp ứng dụng không bị buộc đóng/khởi động lại giữa chừng; đồng thời bảo toàn hạn mới khi app resume.
+  - **Với các app khác**: Cho phép gia hạn ngay (kể cả còn `< 3 ngày` hoặc gần hết hạn) mà **không cần cài lại file `.ipa`**, tự khôi phục đường dẫn container UUID nếu `IPA Auto Sign` vừa được cập nhật, và chỉ fallback ký lại toàn gói khi chứng chỉ gốc bị thu hồi hoặc đổi Apple Team.
+- **Tự phát hiện & tự đóng gói chính IPA Auto Sign**: Tự đọc `Info.plist` và `embedded.mobileprovision` của live bundle đang chạy, đóng gói ngược thành `.ipa` sạch (tự loại `_CodeSignature`, `SC_Info`, `embedded.mobileprovision` và strip suffix `.TEAM_ID`) để sẵn sàng dùng cho các tình huống cần fallback ký lại toàn bộ.
+- **Theo dõi & gia hạn 1 chạm**: Đếm ngược hạn chứng chỉ 7 ngày với trạng thái trực quan (**Xanh** > 3 ngày, **Vàng** ≤ 3 ngày, **Đỏ** < 24 giờ), hiển thị banner cảnh báo sắp/đã hết hạn ngay trên màn hình **Ứng dụng**, chạm badge để gia hạn ngay từng app hoặc bấm **Gia hạn tất cả**; hỗ trợ đồng bộ hạn thực tế trực tiếp từ `misagent` trên thiết bị.
+- **Tự động gia hạn nền & Nhắc hạn thông minh**: Tự xin quyền thông báo iOS ngay khi khởi động, lên lịch 5 mốc nhắc (`ngưỡng cài đặt` (1–3 ngày), `1 ngày`, `12 giờ`, `2 giờ` và `khi hết hạn`) không làm mất thông báo đã giao; hiển thị trạng thái quyền iOS + nút **Gửi thử** trong tab **Tự động**, chạy `BGAppRefreshTask` / `BGProcessingTask` và tích hợp **iOS Shortcuts Automation** qua URL Scheme (`ipaautosign://refresh-all`, `ipaautosign://refresh?bundleId=<id>`).
 - **Mở trực tiếp từ Tệp (Files) / AirDrop / Share Sheet**: Hỗ trợ mở và xử lý ngay các định dạng `.ipa`, `.mobiledevicepairing` và `.ipasignaccount`.
 - **Tối ưu giới hạn Apple ID Free**: Tùy chọn `ReuseMain` để dùng chung App ID chính cho App Extensions, tiết kiệm giới hạn 10 App ID/tuần.
 
@@ -69,24 +72,44 @@ flutter analyze
 flutter test
 ```
 
-### 5. Build Release & Cài đặt lên iPhone thật
+### 5. Build `.ipa` & Cài đè trực tiếp lên iPhone thật
+
+#### Cách 1: Tự động build & đóng gói file `.ipa` Release (Khuyến nghị)
+```bash
+./scripts/build_release_ipa.sh
+# Hoặc bỏ qua bước build lại Rust nếu XCFramework đã có sẵn:
+./scripts/build_release_ipa.sh --skip-rust
+```
+Script tự động build `IpaSignerCore.xcframework`, chạy `flutter pub get` + `flutter build ios --release` (tự động chạy `xcodebuild -allowProvisioningUpdates` nếu máy chưa cache profile), kiểm tra `codesign` & đủ 20 symbol `autosign_*`, rồi xuất file cài đặt tại `dist/IPA-Auto-Sign-Release.ipa`.
+
+#### Cách 2: Tự động build & cài đè trực tiếp lên iPhone (giữ nguyên dữ liệu)
+```bash
+# Tự nhận diện iPhone đang ghép nối (khi chỉ có 1 máy available)
+./scripts/install_ios_device.sh
+
+# Hoặc chỉ định theo tên thiết bị / CoreDevice UUID
+./scripts/install_ios_device.sh "iPhone 14 Plus"
+
+# Cài nhanh không build lại Rust / Flutter nếu đã build sẵn
+./scripts/install_ios_device.sh "iPhone 14 Plus" --skip-rust
+./scripts/install_ios_device.sh "iPhone 14 Plus" --skip-build
+```
+Script luôn cài đè trực tiếp qua `xcrun devicectl device install app` (**không gỡ app cũ**), giữ nguyên toàn bộ dữ liệu đăng nhập Apple ID, Pairing File và danh sách ứng dụng đã lưu.
+
+#### Cách 3: Build & cài đặt thủ công bằng CLI
 ```bash
 # Build bản Release cho thiết bị iOS
 flutter build ios --release
 
-# Kiểm tra danh sách thiết bị kết nối qua CoreDevice / Flutter
+# Kiểm tra danh sách thiết bị kết nối qua CoreDevice
 xcrun devicectl list devices
-flutter devices
 
-# Cài đặt và khởi chạy bằng CoreDevice CLI (thay <COREDEVICE_UUID> bằng Identifier của máy)
+# Cài đè và khởi chạy bằng CoreDevice CLI (thay <COREDEVICE_UUID> bằng Identifier của máy)
 xcrun devicectl device install app --device <COREDEVICE_UUID> build/ios/iphoneos/Runner.app
 xcrun devicectl device process launch --device <COREDEVICE_UUID> com.ndk.ipaautosign
-
-# Hoặc build + chạy trực tiếp qua Flutter (thay <FLUTTER_DEVICE_ID> bằng UDID thiết bị)
-flutter run --release -d <FLUTTER_DEVICE_ID>
 ```
 
-Nếu đây là lần đầu cài bằng tài khoản Free / Personal Team trên iPhone, vào **Cài đặt → Cài đặt chung → Quản lý VPN & Thiết bị** để **Tin cậy (Trust)** chứng chỉ nhà phát triển trước khi mở app.
+Nếu đây là lần đầu cài hoặc vừa tạo Provisioning Profile mới bằng tài khoản Free / Personal Team trên iPhone, vào **Cài đặt → Cài đặt chung → Quản lý VPN & Thiết bị** để **Tin cậy (Trust)** chứng chỉ nhà phát triển trước khi mở app.
 
 ---
 
@@ -94,9 +117,9 @@ Nếu đây là lần đầu cài bằng tài khoản Free / Personal Team trên
 
 ### 1. Dọn dẹp Flutter & iOS (Build artifacts / Pods)
 ```bash
-# Xoá build/ của Flutter và Pods/symlinks trong iOS
+# Xoá build/, dist/ và Pods/symlinks trong iOS
 flutter clean
-rm -rf ios/Pods ios/.symlinks ios/Flutter/Flutter.framework ios/Flutter/Flutter.podspec
+rm -rf dist ios/Pods ios/.symlinks ios/Flutter/Flutter.framework ios/Flutter/Flutter.podspec
 
 # (Tuỳ chọn) Dọn cache global của Pub, CocoaPods & Xcode DerivedData để giải phóng ổ đĩa
 flutter pub cache clean
@@ -108,7 +131,7 @@ rm -rf ~/Library/Developer/Xcode/DerivedData/Runner-*
 ```bash
 # Xoá toàn bộ artefact biên dịch Rust (target/) và XCFramework đã đóng gói
 cargo clean --manifest-path rust/ipa_signer_core/Cargo.toml
-rm -rf ios/IpaSignerCore/IpaSignerCore.xcframework
+rm -rf ios/IpaSignerCore/IpaSignerCore.xcframework ios/IpaSignerCore/.headers_xc
 
 # (Tuỳ chọn) Dọn cache crate tải về toàn cục của Cargo (~/.cargo)
 rm -rf ~/.cargo/registry/cache ~/.cargo/registry/src ~/.cargo/git/checkouts
@@ -119,7 +142,7 @@ rm -rf ~/.cargo/registry/cache ~/.cargo/registry/src ~/.cargo/git/checkouts
 # 1. Dọn sạch cả Flutter, iOS và Rust
 flutter clean
 cargo clean --manifest-path rust/ipa_signer_core/Cargo.toml
-rm -rf ios/Pods ios/.symlinks ios/IpaSignerCore/IpaSignerCore.xcframework build/NdK_iP.mobiledevicepairing
+rm -rf dist ios/Pods ios/.symlinks ios/IpaSignerCore/IpaSignerCore.xcframework ios/IpaSignerCore/.headers_xc
 
 # 2. Khôi phục & build lại theo đúng thứ tự
 ./scripts/build_rust_ios.sh && flutter pub get && (cd ios && pod install)
@@ -157,7 +180,10 @@ ipa_autosign/
 ├── ios/
 │   ├── Runner/                 # AppDelegate.swift (BGTask, UIDocumentPicker, URL/File handoff), Info.plist
 │   └── IpaSignerCore/          # Local CocoaPod wrapper + IpaSignerForceLink + XCFramework
-├── scripts/                    # Script build đa kiến trúc Rust XCFramework & macOS dylib
+├── scripts/                    # Script build Rust XCFramework, đóng gói .ipa & cài đè iPhone thật
+│   ├── build_rust_ios.sh       # Build staticlib iOS/Sim, dylib macOS & XCFramework
+│   ├── build_release_ipa.sh    # Build Release & đóng gói dist/IPA-Auto-Sign-Release.ipa
+│   └── install_ios_device.sh   # Tự tìm iPhone paired & cài đè Release giữ nguyên data
 ├── test/                       # Unit tests, Widget tests & macOS FFI smoke tests
 └── docs/
     └── TECHNICAL.md            # Tài liệu kỹ thuật chi tiết (kiến trúc, FFI, storage, crypto)

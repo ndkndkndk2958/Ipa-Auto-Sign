@@ -87,14 +87,14 @@ Crate `ipa_signer_core` (Rust edition `2024`, `crate-type = ["staticlib", "cdyli
 | Module | Vai trò & Thiết kế cốt lõi |
 |---|---|
 | `lib.rs` | Export 8 module công khai: `account_backup`, `auth`, `device`, `ffi`, `ipa`, `models`, `signer`, `storage`. |
-| `models.rs` | Các DTO `#[serde(rename_all = "camelCase")]`, `FfiEnvelope<T>`, `CoreError { code: Option<&'static str>, message: String }`, hằng số `DEFAULT_VPN_IP = "10.7.0.1"`, `DEFAULT_ANISETTE_URL = "https://ani.iloader.app"`, `SEVEN_DAYS_SECS = 604_800`, `SELF_APP_ID = "self-ipa-auto-sign"`. |
-| `ffi.rs` | Lớp ranh giới C ABI: bọc mọi call trong `ffi_guard` (`std::panic::catch_unwind`), parse JSON đầu vào, serialize `FfiEnvelope<T>` thành `CString::into_raw()`, cung cấp `autosign_free_string`. |
+| `models.rs` | Các DTO `#[serde(rename_all = "camelCase")]`, `FfiEnvelope<T>`, `CoreError { code: Option<&'static str>, message: String }`, `ProvisioningProfileInfo` (kèm `developer_cert_sha256`), hằng số `DEFAULT_VPN_IP = "10.7.0.1"`, `DEFAULT_ANISETTE_URL = "https://ani.iloader.app"`, `SEVEN_DAYS_SECS = 604_800`, `SELF_APP_ID = "self-ipa-auto-sign"`. |
+| `ffi.rs` | Lớp ranh giới C ABI: bọc mọi call trong `ffi_guard` (`std::panic::catch_unwind`), parse JSON đầu vào, serialize `FfiEnvelope<T>` thành `CString::into_raw()`, điều hướng `autosign_refresh_app` qua `refresh_tracked_app()`, cung cấp `autosign_free_string`. |
 | `auth.rs` | Khởi tạo Tokio multi-thread runtime (`OnceLock<Runtime>`, `worker_threads(4)`), cài đặt `rustls::crypto::ring::default_provider()`, quản lý `AuthManager` (`Mutex<AuthInternalState>` + `tokio::sync::mpsc::unbounded_channel` cho 2FA callback), trích xuất SPD dưới dạng binary plist Base64, khôi phục `DeveloperSession` từ SPD. |
-| `device.rs` | Validate & import `.mobiledevicepairing` bằng `idevice::pairing_file::PairingFile`, dựng `TcpProvider` tới `vpn_ip:62078`, kiểm tra `LockdownClient` (timeout `6s`), duy trì `HeartbeatSession` (`com.apple.mobile.heartbeat` Marco/Polo) và đồng bộ provisioning profiles qua `MisagentClient::copy_all()` (timeout `10s`). |
-| `ipa.rs` | Đọc `Info.plist` & icon trực tiếp từ `ZipArchive` mà không giải nén; giải mã CMS `.mobileprovision` và đọc X.509 DER `DeveloperCertificates[0]` Subject CN (`OID 2.5.4.3`); chuyển đổi ảnh icon `CgBI` PNG độc quyền của Apple sang PNG RGBA chuẩn; đóng gói live `.app` bundle thành `.ipa` sạch (`package_app_bundle_to_ipa`). |
-| `signer.rs` | Quản lý `OperationProgress` toàn cục; cấu hình `SideloaderBuilder` (`MaxCertsBehavior::Revoke`, `ExtensionsBehavior::ReuseMain`/`RegisterAll`, `delete_app_after_install(false)`); ký IPA và cài đặt qua `install_signed_bundle` (giữ `HeartbeatSession` + stream 256 KB lên `PublicStaging/` qua `AfcClient` + `InstallationProxyClient`); dọn thư mục tạm bằng RAII `TempBundleCleanup`; thực thi `sync_self_app` & `refresh_all_expiring`. |
+| `device.rs` | Validate & import `.mobiledevicepairing` bằng `idevice::pairing_file::PairingFile`, dựng `TcpProvider` tới `vpn_ip:62078`, kiểm tra `LockdownClient` (timeout `6s`), duy trì `HeartbeatSession` (`com.apple.mobile.heartbeat` Marco/Polo) và đồng bộ provisioning profiles qua `MisagentClient::copy_all()` (timeout `10s`, giữ `is_self_app` đứng đầu). |
+| `ipa.rs` | Đọc `Info.plist` & icon trực tiếp từ `ZipArchive` mà không giải nén; giải mã CMS `.mobileprovision` và trích xuất X.509 DER `DeveloperCertificates[0]` Subject CN (`OID 2.5.4.3`) cùng danh sách SHA-256 `developer_cert_sha256`; chuyển đổi ảnh icon `CgBI` PNG độc quyền của Apple sang PNG RGBA chuẩn; đóng gói live `.app` bundle thành `.ipa` sạch (`package_app_bundle_to_ipa`). |
+| `signer.rs` | Quản lý `OperationProgress` toàn cục; gia hạn tại chỗ qua `MisagentClient` (`refresh_tracked_app()` / `try_renew_profile_via_misagent()` + `profiles_share_signing_cert()`); chỉ fallback ký lại & cài qua `install_signed_bundle` (giữ `HeartbeatSession` + stream 256 KB lên `PublicStaging/` + `preferred_bundle_id`) khi đổi team hoặc cert cũ bị thu hồi; dọn thư mục tạm bằng RAII `TempBundleCleanup`; thực thi `sync_self_app` & `refresh_all_expiring`. |
 | `account_backup.rs` | Xuất, xem trước và nhập file `.ipasignaccount` (format `ipa_auto_sign_account_v1`) kèm tuỳ chọn mã hoá AES-256-GCM + PBKDF2-HMAC-SHA256 (`100_000` vòng). |
-| `storage.rs` | Quản lý `StorageLayout` và đọc/ghi atomic `tracked_apps.json` (`write` ra `tracked_apps.json.tmp` rồi `rename`). |
+| `storage.rs` | Quản lý `StorageLayout`, tự khôi phục đường dẫn container UUID cũ (`resolve_ipa_path`, `resolve_icon_path`) khi `load_apps()` và đọc/ghi atomic `tracked_apps.json` (`write` ra `tracked_apps.json.tmp` rồi `rename`). |
 
 ---
 
@@ -275,7 +275,12 @@ Chi tiết xử lý đặc biệt trong `ipa.rs`, `device.rs` và `signer.rs`:
 - **Thu hồi chứng chỉ 3 tầng tránh `Developer error 7252` (`retrieve_cert_identity`)**: Khi đạt giới hạn chứng chỉ (`7460`), `isideload` mặc định gọi `revoke_development_cert(..., None)` đánh vào endpoint `QH65B2/ios/revokeDevelopmentCert.action` nên thất bại `7252` với chứng chỉ universal `"Apple Development"` do Xcode tạo. `signer.rs` dùng `MaxCertsBehavior::Error` để tự xử lý `7460`: gộp danh sách cert từ cả `DeveloperDeviceType::Any` và `DeveloperDeviceType::Ios`, xếp ưu tiên 3 tầng (`IPA Auto Sign` cũ → `"iOS Development"` / `"iPhone Developer"` → `"Apple Development"` universal của Xcode), và gọi `DeveloperDeviceType::Any` (`revokeDevelopmentCert.action` không có `/ios/`) trước rồi mới fallback `DeveloperDeviceType::Ios`.
 - **Cài đè trực tiếp IPA đã ký sẵn từ Xcode (`inspect_presigned_ipa_for_device`)**: Trước khi gọi Apple Developer API ở thao tác `install`, `install_or_refresh_inner()` kiểm tra xem `.ipa` đã có `_CodeSignature/CodeResources` và `embedded.mobileprovision` còn hạn (> 5 ngày, hoặc > 5 phút nếu chưa đăng nhập Apple ID) khớp với `UDID` thiết bị hiện tại chưa. Nếu khớp, app giải nén bundle và cài đè trực tiếp qua `install_signed_bundle()` bằng đúng profile Xcode (không cần đăng nhập Apple ID, không xoay cert Xcode); đến kỳ gia hạn (`refresh`), app mới chạy `sign_ipa_bundle()`.
 - **Phục hồi phiên Apple ID âm thầm (`restore_developer_session` + `latest_spd`)**: Do `GsIdmsToken` trong `SPD` bị Apple GrandSlam hết hạn sau khoảng 1 giờ (`Auth error -22411`), `auth.rs` tự động lưu bản `SPD` mới nhất vào `isideload_store/<hash>/latest_spd` và khi gặp `-22411` sẽ dùng mật khẩu trong iOS Keychain (hoặc từ file `.ipasignaccount` có mã hoá AES-256-GCM) cùng `anisette_state` đã tin cậy để SRP re-login âm thầm xin `SPD` mới không cần hỏi lại 2FA. Các lỗi mạng / Anisette trả mã `NETWORK_ERROR` riêng để không xoá phiên đăng nhập đang lưu trong Keychain.
-- **Giữ nguyên Bundle ID cài đè tại chỗ (`resolve_target_bundle_id`)**: Thay cho `Sideloader::sign_app` (luôn ép `CFBundleIdentifier` thành `<bundle_id>.<team_id>` tạo thành bản sao mới), `signer.rs` kiểm tra App ID trên team (`list_app_ids`): nếu Bundle ID gốc đã thuộc team (như app Xcode `com.ndk.kAndroidGallery`, `com.ndk.ipaautosign`) hoặc đăng ký trực tiếp được (`add_app_id`), app giữ nguyên Bundle ID gốc để iOS cài đè tại chỗ (bảo toàn container & Keychain); chỉ gắn suffix `.{team_id}` nếu Bundle ID gốc đã bị tài khoản khác chiếm global hoặc chứa dấu `_`.
+- **Gia hạn tại chỗ không cần cài lại IPA & không restart chính app (`refresh_tracked_app` + `try_renew_profile_via_misagent`)**:
+  - Khi gia hạn từng app (`autosign_refresh_app`) hoặc hàng loạt (`refresh_all_expiring`), `signer.rs` ưu tiên tải Provisioning Profile 7 ngày mới trực tiếp từ Apple Developer cho `signed_bundle_id` (và các App Extension đi kèm nếu có) mà **không** gọi `retrieve_cert_identity()` hay `InstallationProxyClient`.
+  - Trước khi ghi profile qua `MisagentClient::install()` (kèm `HeartbeatSession` + 1 lần reconnect retry), hàm `profiles_share_signing_cert()` đối chiếu SHA-256 trong `DeveloperCertificates` của profile đang cài trên iPhone với profile mới vừa tải; đồng thời dọn các profile cũ trùng `application-identifier`.
+  - Nhờ bỏ qua `InstallationProxyClient`: chính app `IPA Auto Sign` không bị `installd` `SIGKILL`/khởi động lại khi tự gia hạn, và các app khác được gia hạn ở bất kỳ mốc nào (kể cả `< 3 ngày`) mà không cần tồn tại file `.ipa`.
+  - Chỉ fallback sang `install_or_refresh_ipa()` (có truyền `preferred_bundle_id = Some(app.signed_bundle_id)` để luôn cài đè đúng Bundle ID đang có) khi app đổi Apple Team hoặc chứng chỉ ký cũ đã bị thu hồi/không còn khớp SHA-256.
+  - Ngoài ra, `StorageLayout::load_apps()` tự chữa lành đường dẫn `ipa_path` và `icon_path` dựa trên `ipas/<app_id>.ipa` và `icons/<app_id>.png` của container hiện tại (`resolve_ipa_path`, `resolve_icon_path`), tránh lỗi `IPA_MISSING` khi iOS đổi Data Container UUID sau mỗi lần cài đè.
 
 ### 4.3. Cơ chế Self-App Sync & Self-Resigning (`self-ipa-auto-sign`)
 
@@ -284,11 +289,12 @@ Khi ứng dụng khởi chạy (`AppsController.initialize`) hoặc quay lại f
 2. `sync_self_app()` trong `signer.rs` đọc `Info.plist` và `embedded.mobileprovision` từ live bundle:
    - Trích xuất Subject CN (`OID 2.5.4.3`) từ chứng chỉ đầu tiên trong `DeveloperCertificates`, phân tách email và certificate tag để tạo `InstalledDevIdentity` (hiển thị ngay trong Cài đặt và tự động điền sẵn email vào form đăng nhập Apple ID).
    - Xoá suffix `.{team_id}` khỏi `CFBundleIdentifier` hiện tại để khôi phục `original_bundle_id`.
+   - Nếu `existing_self` trong `tracked_apps.json` có cùng `signed_bundle_id` và `team_id` nhưng `expires_at_epoch` lớn hơn `profile.expires_at_epoch` trong `Runner.app/embedded.mobileprovision` tĩnh (do vừa gia hạn nhanh qua `misagent` mà không cài đè bundle), `sync_self_app()` bảo toàn `signed_at_epoch`, `expires_at_epoch` và `profile_uuid` mới hơn đó.
    - Gọi `package_app_bundle_to_ipa()` đóng gói `Runner.app` hiện tại vào `ipas/self-ipa-auto-sign.ipa`, tự động bỏ qua `_CodeSignature`, `SC_Info`, `embedded.mobileprovision` và symlink; bỏ qua bước nén lại nếu file IPA đích đã tồn tại, lớn hơn `1024` bytes và có `modified >= Info.plist.modified`.
    - Lưu mục `self-ipa-auto-sign` (`isSelfApp = true`) lên đầu danh sách theo dõi (không cho phép người dùng xoá khỏi danh sách).
 3. **Thứ tự an toàn khi tự gia hạn chính mình**:
-   - Trong `install_or_refresh_inner`: nếu `is_self_app == true`, bản ghi `TrackedApp` với `expires_at_epoch` mới được ghi xuống `tracked_apps.json` **trước** khi gọi `install_app`. Lý do: khi `InstallationProxy` cài đè chính app đang chạy, iOS sẽ terminate tiến trình hiện tại trước khi `install_app` kịp return; nếu `install_app` trả lỗi trước khi terminate, code sẽ rollback về bản ghi `existing` cũ.
-   - Trong `refresh_all_expiring`: danh sách app đến hạn được sắp xếp `due_apps.sort_by_key(|a| a.is_self_app)` để các app ngoài luôn được gia hạn xong trước, rồi mới gia hạn `self-ipa-auto-sign` ở cuối cùng (cả batch dùng chung một `DeveloperSession` để hạn chế gọi Apple GSA nhiều lần).
+   - Mặc định `refresh_tracked_app()` gia hạn `self-ipa-auto-sign` tại chỗ qua `misagent` nên tiến trình đang chạy không bị ngắt.
+   - Trong trường hợp hiếm hoi phải fallback về `install_or_refresh_inner`: bản ghi `TrackedApp` mới được ghi xuống `tracked_apps.json` **trước** khi gọi `install_signed_bundle` (và rollback về `existing` nếu lỗi trước khi `installd` terminate); đồng thời `refresh_all_expiring` luôn sắp xếp `due_apps.sort_by_key(|a| a.is_self_app)` để các app ngoài chạy trước.
 
 ### 4.4. Luồng Tự động gia hạn nền & Lập lịch
 
@@ -299,8 +305,17 @@ Khi ứng dụng khởi chạy (`AppsController.initialize`) hoặc quay lại f
 2. **Thực thi `BGTask` (`AppDelegate.swift`)**:
    - Đăng ký cả `BGAppRefreshTaskRequest` (`com.ndk.ipa_auto_sign.refresh`) và `BGProcessingTaskRequest` (`com.ndk.ipa_auto_sign.processing`, bật `requiresNetworkConnectivity = true`).
    - Khi iOS đánh thức task, Swift lên lịch lại chu kỳ kế tiếp (`6 * 3600`s), gọi `onBackgroundRefreshTriggered` sang Dart để chạy `appsController.refreshAll(forceAll: false, isBackground: true)`, và gắn `expirationHandler` để gọi `task.setTaskCompleted(success: false)` nếu hết quota thời gian nền.
-3. **Local Notifications (`LocalNotificationService`)**:
-   - Giữ 10 slot cảnh báo ngưỡng (ID `1000..1009`) tại `expiresAt - thresholdDays`, và 10 slot cảnh báo khẩn (ID `2000..2009`) tại `expiresAt - 12h`.
+3. **Local Notifications & Cảnh báo trong app (`LocalNotificationService`, `AutoRefreshScreen`, `AppsScreen`)**:
+   - Khi khởi động (`_boot()` trong `main.dart`), nếu `notificationsEnabled == true`, app chủ động gọi `requestPermissions()` để iOS hiển thị hộp thoại xin quyền ngay lần đầu.
+   - Hàm thuần `buildExpiryReminderSchedule()` sắp xếp theo hạn gần nhất (giới hạn tối đa 10 app / 50 lịch để dưới trần 64 pending notifications của iOS) và lập tối đa 5 mốc cho mỗi app trong dải ID `1000..3999` dùng `tz.UTC` + buffer `+5s`:
+     - `1000 + i`: trước `thresholdDays` (1–5 ngày)
+     - `1500 + i`: trước `1 ngày` (chỉ thêm khi `thresholdDays > 1`)
+     - `2000 + i`: trước `12 giờ`
+     - `2500 + i`: trước `2 giờ`
+     - `3000 + i`: đúng thời điểm hết hạn
+   - `syncExpiryReminders()` chỉ `cancel` các lịch pending nằm trong `[1000, 4000)` từ `pendingNotificationRequests()` để không xoá mất thông báo đã giao trong Notification Center, và dùng `presentBanner: true` + `presentList: true` cho iOS 14+.
+   - `AutoRefreshScreen` kiểm tra quyền thực tế qua `arePermissionsGranted()`, hiển thị banner yêu cầu cấp quyền (tự refresh khi app resume từ Cài đặt iOS) hoặc số lượng lịch pending (`pendingReminderCount()`) kèm nút **Gửi thử** (`showImmediate` ID `9099`).
+   - `AppsScreen` hiển thị `_ExpiryWarningBanner` ngay dưới thanh trạng thái khi có app sắp chạm ngưỡng hoặc đã hết hạn kèm nút **Gia hạn** nhanh.
    - Thông báo tức thì khi chạy nền: ID `9001` (chưa đăng nhập), `9002` (hoàn tất hoặc lỗi một phần), `9003` (`BackendException`).
 4. **iOS Shortcuts Automation**: Vì iOS không cho phép app tự bật VPN trong background, người dùng cấu hình Automation trong Shortcuts: *Connect VPN (StosVPN/LocalDevVPN)* → *Open URL `ipaautosign://refresh-all`*.
 
@@ -378,17 +393,21 @@ Chứa `email`, `firstName`, `lastName`, `teamId`, `teamName`, `accountLabel`, `
 
 ## 6. Build Pipeline, Testing & Troubleshooting
 
-### 6.1. Pipeline Build Rust XCFramework (`scripts/build_rust_ios.sh`)
-Script thực hiện 4 bước:
-1. Compile staticlib cho thiết bị thật: `IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios`.
-2. Compile staticlib cho simulator: `IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios-sim`.
-3. Compile dynamic library host macOS: `cargo build --release` (tạo `libipa_signer_core.dylib` để chạy `flutter test` trực tiếp trên macOS).
-4. Đóng gói `ios/IpaSignerCore/IpaSignerCore.xcframework` kèm header `ipa_signer_core.h` bằng `xcodebuild -create-xcframework`.
+### 6.1. Pipeline Build Rust, Đóng gói IPA & Cài đặt thiết bị (`scripts/`)
+- **`scripts/build_rust_ios.sh`**:
+  1. Compile staticlib cho thiết bị thật: `IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios`.
+  2. Compile staticlib cho simulator: `IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios-sim`.
+  3. Compile dynamic library host macOS: `cargo build --release` (tạo `libipa_signer_core.dylib` để chạy `flutter test` trực tiếp trên macOS).
+  4. Đóng gói `ios/IpaSignerCore/IpaSignerCore.xcframework` kèm header `ipa_signer_core.h` bằng `xcodebuild -create-xcframework`.
+- **`scripts/build_release_ipa.sh`** (`[--skip-rust]`):
+  - Tự động chạy `build_rust_ios.sh` (trừ khi truyền `--skip-rust` và đã có XCFramework), `flutter pub get`, `flutter build ios --release` (tự động fallback `xcodebuild -allowProvisioningUpdates build` nếu thiếu profile cache), kiểm tra `codesign --verify --deep --strict` + `>= 20` symbol `autosign_*`, rồi đóng gói `dist/IPA-Auto-Sign-Release.ipa`.
+- **`scripts/install_ios_device.sh`** (`[device-name-or-uuid] [--skip-rust] [--skip-build]`):
+  - Tự tìm iPhone ở trạng thái `available (paired)` qua `xcrun devicectl list devices`, build Release (nếu chưa truyền `--skip-build`), xác thực `embedded.mobileprovision` + symbol FFI, rồi cài đè trực tiếp bằng `xcrun devicectl device install app` (không gỡ app cũ để giữ nguyên dữ liệu đăng nhập & container) và khởi chạy ứng dụng.
 
 Pod `IpaSignerCore.podspec` liên kết thêm `c++`, `resolv`, `Security`, `SystemConfiguration` và bật `DEFINES_MODULE = YES` để `AppDelegate.swift` có thể `import IpaSignerCore`.
 
 ### 6.2. Kiểm chứng Build Release & Symbol FFI
-Sau khi chạy `flutter build ios --release` (hoặc `xcodebuild -allowProvisioningUpdates`), luôn kiểm tra 2 điểm:
+Các bước kiểm tra thủ công tương đương với bước verify tự động trong `scripts/build_release_ipa.sh`:
 ```bash
 # 1. Xác nhận chữ ký & embedded.mobileprovision
 codesign -dvv build/ios/iphoneos/Runner.app
@@ -399,16 +418,17 @@ nm -gU build/ios/iphoneos/Runner.app/Frameworks/IpaSignerCore.framework/IpaSigne
 ```
 
 ### 6.3. Chiến lược Kiểm thử
-- **Rust Unit Tests** (`cargo test --manifest-path rust/ipa_signer_core/Cargo.toml`):
+- **Rust Unit Tests** (`cargo test --manifest-path rust/ipa_signer_core/Cargo.toml` — 17 tests):
   - `ffi`: khởi tạo runtime, `list_apps`, `get_progress` roundtrip.
   - `models`: toán học tính ngày/giây còn lại và ngưỡng gia hạn (`remaining_days_ceil`, `needs_refresh`).
-  - `storage`: upsert, deduplicate theo `original_bundle_id`, toggle `auto_refresh`, remove app + xoá file.
-  - `ipa`: parse `.mobileprovision` bọc CMS + X.509 CN, đóng gói bundle thành IPA (strip `_CodeSignature` & `.TEAM_ID`), inspect metadata/icon, giải mã `CgBI` BGRA → RGBA PNG.
-  - `signer`: `sync_self_app` trên mock bundle `Runner.app`.
+  - `storage`: upsert, deduplicate theo `original_bundle_id`, toggle `auto_refresh`, remove app + xoá file, tự chữa lành đường dẫn khi đổi container UUID (`load_apps_heals_stale_container_uuid_paths`).
+  - `ipa`: parse `.mobileprovision` bọc CMS + X.509 CN + `developer_cert_sha256`, đóng gói bundle thành IPA (strip `_CodeSignature` & `.TEAM_ID`), inspect metadata/icon, giải mã `CgBI` BGRA → RGBA PNG.
+  - `signer`: `sync_self_app` trên mock bundle `Runner.app`, bảo toàn hạn mới từ `misagent` (`sync_self_app_preserves_newer_misagent_expiry`), đối chiếu SHA-256 cert (`profiles_share_signing_cert_detects_overlap_and_revocation`), phân tầng thu hồi cert và giữ Bundle ID gốc.
   - `account_backup`: roundtrip export/inspect/import cả dạng mã hoá AES-256-GCM và dạng không mã hoá, kiểm tra mã lỗi `INVALID_PASSPHRASE`.
-- **Flutter Tests** (`flutter test`):
+- **Flutter Tests** (`flutter test` — 16 tests + `notification_service_test.dart`):
   - `tracked_app_test.dart`: formatting badge (`ngày`/`giờ`/`Hết hạn`) và severity (`healthy`/`warning`/`critical`).
-  - `apps_controller_and_widget_test.dart`: kiểm thử `AppsController`, `AuthController`, `AppsScreen` qua `FakeSignerBackend`, `FakeSessionStore`, `FakeNativeBridge`, `FakeNotifier` (cài IPA, threshold auto refresh, xử lý `AUTH_EXPIRED`, widget tap badge 1-tap refresh, self-app sync, account export/import).
+  - `notification_service_test.dart`: lập lịch 5 mốc nhắc hạn, tránh trùng mốc 1 ngày khi `thresholdDays == 1`, bỏ qua mốc quá khứ và giới hạn 10 app / 50 thông báo.
+  - `apps_controller_and_widget_test.dart`: kiểm thử `AppsController`, `AuthController`, `AppsScreen`, `AutoRefreshScreen`, `IpaAutoSignApp._boot()` qua `FakeSignerBackend`, `FakeSessionStore`, `FakeNativeBridge`, `FakeNotifier` (cài IPA, threshold auto refresh, xử lý `AUTH_EXPIRED`, widget tap badge 1-tap refresh, self-app sync, account export/import, xin quyền thông báo khi boot, banner cảnh báo sắp/đã hết hạn, cảnh báo quyền & gửi thử thông báo).
   - `ffi_smoke_test.dart`: kiểm thử `FfiSignerBackend` gọi trực tiếp `libipa_signer_core.dylib` thật trên macOS.
 
 ### 6.4. Troubleshooting thực tế

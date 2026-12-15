@@ -40,6 +40,30 @@ impl StorageLayout {
         self.root.join(PAIRING_FILE_NAME)
     }
 
+    pub fn resolve_ipa_path(&self, app_id: &str, stored_path: &str) -> Option<PathBuf> {
+        let canonical = self.ipas_dir().join(format!("{app_id}.ipa"));
+        if canonical.exists() {
+            return Some(canonical);
+        }
+        if !stored_path.is_empty() && Path::new(stored_path).exists() {
+            return Some(PathBuf::from(stored_path));
+        }
+        None
+    }
+
+    pub fn resolve_icon_path(&self, app_id: &str, stored_path: Option<&str>) -> Option<String> {
+        let canonical = self.icons_dir().join(format!("{app_id}.png"));
+        if canonical.exists() {
+            return Some(canonical.to_string_lossy().to_string());
+        }
+        if let Some(path) = stored_path {
+            if !path.is_empty() && Path::new(path).exists() {
+                return Some(path.to_string());
+            }
+        }
+        None
+    }
+
     pub fn load_apps(&self) -> Result<Vec<TrackedApp>, String> {
         let path = self.registry_path();
         if !path.exists() {
@@ -50,8 +74,17 @@ impl StorageLayout {
         if data.trim().is_empty() {
             return Ok(Vec::new());
         }
-        serde_json::from_str(&data)
-            .map_err(|e| format!("Dữ liệu tracked_apps.json bị lỗi: {e}"))
+        let mut apps: Vec<TrackedApp> = serde_json::from_str(&data)
+            .map_err(|e| format!("Dữ liệu tracked_apps.json bị lỗi: {e}"))?;
+        for app in &mut apps {
+            if let Some(resolved) = self.resolve_ipa_path(&app.id, &app.ipa_path) {
+                app.ipa_path = resolved.to_string_lossy().to_string();
+            }
+            if let Some(resolved) = self.resolve_icon_path(&app.id, app.icon_path.as_deref()) {
+                app.icon_path = Some(resolved);
+            }
+        }
+        Ok(apps)
     }
 
     pub fn save_apps(&self, apps: &[TrackedApp]) -> Result<(), String> {
@@ -162,6 +195,47 @@ mod tests {
         let list = layout.remove_app("id-1").unwrap();
         assert!(list.is_empty());
         assert!(!ipa_file.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_apps_heals_stale_container_uuid_paths() {
+        let dir = std::env::temp_dir().join(format!("heal_test_{}", uuid::Uuid::new_v4()));
+        let layout = StorageLayout::new(&dir).unwrap();
+        std::fs::create_dir_all(layout.ipas_dir()).unwrap();
+        std::fs::create_dir_all(layout.icons_dir()).unwrap();
+
+        let current_ipa = layout.ipas_dir().join("app-heal.ipa");
+        let current_icon = layout.icons_dir().join("app-heal.png");
+        std::fs::write(&current_ipa, b"ipa-bytes").unwrap();
+        std::fs::write(&current_icon, b"png-bytes").unwrap();
+
+        let stale_app = TrackedApp {
+            id: "app-heal".into(),
+            name: "Healed App".into(),
+            original_bundle_id: "com.example.heal".into(),
+            signed_bundle_id: "com.example.heal.TEAM".into(),
+            version: "1.0".into(),
+            ipa_path: "/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/ipa_auto_sign/ipas/app-heal.ipa".into(),
+            icon_path: Some("/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/ipa_auto_sign/icons/app-heal.png".into()),
+            signed_at_epoch: 100,
+            expires_at_epoch: 700,
+            team_id: "TEAM".into(),
+            profile_uuid: None,
+            auto_refresh_enabled: true,
+            is_self_app: false,
+            last_error: None,
+        };
+        layout.save_apps(&[stale_app]).unwrap();
+
+        let loaded = layout.load_apps().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].ipa_path, current_ipa.to_string_lossy());
+        assert_eq!(
+            loaded[0].icon_path.as_deref(),
+            Some(current_icon.to_string_lossy().as_ref())
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

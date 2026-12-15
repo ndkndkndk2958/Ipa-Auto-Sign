@@ -148,6 +148,46 @@ class AppsScreen extends StatelessWidget {
                   onTapAppleId: () => _openLoginSheet(context),
                 ),
               ),
+              if (!isBusy)
+                Builder(
+                  builder: (_) {
+                    final expiredApps =
+                        apps.where((a) => a.isExpired(now)).toList();
+                    final soonApps = apps
+                        .where(
+                          (a) =>
+                              !a.isExpired(now) &&
+                              a.needsRefresh(now, settings.autoRefreshThresholdDays),
+                        )
+                        .toList();
+                    if (expiredApps.isEmpty && soonApps.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    final affected = [...expiredApps, ...soonApps];
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        AppSpacing.md,
+                        AppSpacing.sm,
+                        AppSpacing.md,
+                        0,
+                      ),
+                      child: _ExpiryWarningBanner(
+                        expiredApps: expiredApps,
+                        soonApps: soonApps,
+                        now: now,
+                        onRefresh: () {
+                          if (affected.length == 1) {
+                            appsController.refreshApp(affected.first.id);
+                          } else if (affected.any((a) => a.autoRefreshEnabled)) {
+                            appsController.refreshAll(forceAll: false);
+                          } else {
+                            appsController.refreshAll(forceAll: true);
+                          }
+                        },
+                      ),
+                    );
+                  },
+                ),
               if (appsController.lastError != null || appsController.lastSuccess != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(
@@ -427,6 +467,90 @@ class _FeedbackBanner extends StatelessWidget {
             visualDensity: VisualDensity.compact,
             onPressed: onDismiss,
             icon: Icon(Icons.close_rounded, size: 16, color: color),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ExpiryWarningBanner extends StatelessWidget {
+  const _ExpiryWarningBanner({
+    required this.expiredApps,
+    required this.soonApps,
+    required this.now,
+    required this.onRefresh,
+  });
+
+  final List<TrackedApp> expiredApps;
+  final List<TrackedApp> soonApps;
+  final DateTime now;
+  final VoidCallback onRefresh;
+
+  String _formatNames(List<TrackedApp> list) {
+    if (list.length <= 2) {
+      return list.map((a) => a.name).join(', ');
+    }
+    final firstTwo = list.take(2).map((a) => a.name).join(', ');
+    return '$firstTwo và ${list.length - 2} app khác';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasExpired = expiredApps.isNotEmpty;
+    final color = hasExpired ? AppColors.rose : AppColors.amber;
+
+    late final String message;
+    if (hasExpired) {
+      message = '${_formatNames(expiredApps)} đã hết hạn chữ ký — gia hạn lại ngay.';
+    } else {
+      final soonest = soonApps.reduce(
+        (a, b) =>
+            a.remainingDuration(now) <= b.remainingDuration(now) ? a : b,
+      );
+      message =
+          '${_formatNames(soonApps)} sắp hết hạn (còn ${soonest.remainingBadgeText(now)}).';
+    }
+
+    return Container(
+      key: const Key('expiry-warning-banner'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            hasExpired ? Icons.warning_amber_rounded : Icons.schedule_rounded,
+            color: color,
+            size: 18,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: color,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            key: const Key('expiry-warning-refresh-button'),
+            onPressed: onRefresh,
+            style: TextButton.styleFrom(
+              foregroundColor: color,
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            ),
+            child: const Text(
+              'Gia hạn',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),

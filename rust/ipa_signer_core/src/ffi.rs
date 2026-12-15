@@ -15,7 +15,8 @@ use crate::device::{check_device_connection, import_pairing_file, sync_expiratio
 use crate::ipa::inspect_ipa;
 use crate::models::{CoreError, FfiEnvelope};
 use crate::signer::{
-    SignInstallParams, get_progress, install_or_refresh_ipa, refresh_all_expiring, sync_self_app,
+    RefreshAppParams, SignInstallParams, get_progress, install_or_refresh_ipa,
+    refresh_all_expiring, refresh_tracked_app, sync_self_app,
 };
 use crate::storage::StorageLayout;
 
@@ -310,6 +311,7 @@ pub extern "C" fn autosign_install_ipa(req_json: *const c_char) -> *mut c_char {
             data_dir: PathBuf::from(req.data_dir),
             ipa_source_path: PathBuf::from(req.ipa_path),
             existing_app_id: None,
+            preferred_bundle_id: None,
             email: req.email,
             spd_base64: req.spd_base64,
             password: req.password,
@@ -325,25 +327,9 @@ pub extern "C" fn autosign_install_ipa(req_json: *const c_char) -> *mut c_char {
 pub extern "C" fn autosign_refresh_app(req_json: *const c_char) -> *mut c_char {
     ffi_guard(|| {
         let req: RefreshAppReq = parse_req(req_json)?;
-        let layout = StorageLayout::new(&req.data_dir).map_err(CoreError::new)?;
-        let apps = layout.load_apps().map_err(CoreError::new)?;
-        let app = apps
-            .into_iter()
-            .find(|a| a.id == req.app_id)
-            .ok_or_else(|| CoreError::new("Không tìm thấy ứng dụng cần gia hạn"))?;
-
-        let ipa_path = PathBuf::from(&app.ipa_path);
-        if !ipa_path.exists() {
-            return Err(CoreError::with_code(
-                "IPA_MISSING",
-                "Không tìm thấy bản IPA lưu trữ gốc. Hãy cài lại file IPA từ máy.",
-            ));
-        }
-
-        let params = SignInstallParams {
+        let params = RefreshAppParams {
             data_dir: PathBuf::from(req.data_dir),
-            ipa_source_path: ipa_path,
-            existing_app_id: Some(req.app_id.clone()),
+            app_id: req.app_id,
             email: req.email,
             spd_base64: req.spd_base64,
             password: req.password,
@@ -352,11 +338,7 @@ pub extern "C" fn autosign_refresh_app(req_json: *const c_char) -> *mut c_char {
             reuse_main_extensions: req.reuse_main_extensions,
         };
 
-        let res = runtime().block_on(install_or_refresh_ipa(params, None));
-        if let Err(ref err) = res {
-            let _ = layout.set_app_error(&req.app_id, Some(err.message.clone()));
-        }
-        res
+        runtime().block_on(refresh_tracked_app(params, None))
     })
 }
 

@@ -6,7 +6,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../apps/controller/apps_controller.dart';
 import '../controller/settings_controller.dart';
 
-class AutoRefreshScreen extends StatelessWidget {
+class AutoRefreshScreen extends StatefulWidget {
   const AutoRefreshScreen({
     super.key,
     required this.settingsController,
@@ -19,6 +19,89 @@ class AutoRefreshScreen extends StatelessWidget {
   final AppNotifier notifier;
 
   static const String shortcutRefreshUrl = 'ipaautosign://refresh-all';
+
+  @override
+  State<AutoRefreshScreen> createState() => _AutoRefreshScreenState();
+}
+
+class _AutoRefreshScreenState extends State<AutoRefreshScreen>
+    with WidgetsBindingObserver {
+  bool? _permissionGranted;
+  int _pendingCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.settingsController.addListener(_onControllersChanged);
+    widget.appsController.addListener(_onControllersChanged);
+    _refreshNotificationStatus();
+  }
+
+  @override
+  void dispose() {
+    widget.settingsController.removeListener(_onControllersChanged);
+    widget.appsController.removeListener(_onControllersChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _handleResumed();
+    }
+  }
+
+  Future<void> _handleResumed() async {
+    final wasGranted = _permissionGranted;
+    await _refreshNotificationStatus();
+    if (wasGranted == false &&
+        _permissionGranted == true &&
+        widget.settingsController.settings.notificationsEnabled) {
+      await widget.appsController.resyncSchedulesFromSettings();
+      await _refreshNotificationStatus();
+    }
+  }
+
+  void _onControllersChanged() {
+    _refreshNotificationStatus();
+  }
+
+  Future<void> _refreshNotificationStatus() async {
+    final granted = await widget.notifier.arePermissionsGranted();
+    final pending = await widget.notifier.pendingReminderCount();
+    if (!mounted) return;
+    if (granted != _permissionGranted || pending != _pendingCount) {
+      setState(() {
+        _permissionGranted = granted;
+        _pendingCount = pending;
+      });
+    }
+  }
+
+  Future<void> _requestAndResync() async {
+    final granted = await widget.notifier.requestPermissions();
+    await widget.appsController.resyncSchedulesFromSettings();
+    await _refreshNotificationStatus();
+    if (!granted && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'iOS đang chặn thông báo. Hãy bật trong Cài đặt iPhone > Thông báo > IPA Auto Sign.',
+          ),
+        ),
+      );
+    }
+  }
+
+  String _notificationSubtitle(int thresholdDays) {
+    final days = thresholdDays.clamp(1, 5);
+    if (days > 1) {
+      return 'Nhắc trước $days ngày, 1 ngày, 12 giờ, 2 giờ và khi hết hạn, hoặc khi chạy nền lỗi.';
+    }
+    return 'Nhắc trước 1 ngày, 12 giờ, 2 giờ và khi hết hạn, hoặc khi chạy nền lỗi.';
+  }
 
   String _formatEpoch(int? epoch) {
     if (epoch == null) return 'Chưa chạy tự động lần nào';
@@ -33,9 +116,9 @@ class AutoRefreshScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Listenable.merge([settingsController, appsController]),
+      animation: Listenable.merge([widget.settingsController, widget.appsController]),
       builder: (context, _) {
-        final s = settingsController.settings;
+        final s = widget.settingsController.settings;
         final theme = Theme.of(context);
 
         return Scaffold(
@@ -65,8 +148,9 @@ class AutoRefreshScreen extends StatelessWidget {
                         ),
                         value: s.autoRefreshEnabled,
                         onChanged: (val) async {
-                          await settingsController.setAutoRefreshEnabled(val);
-                          await appsController.resyncSchedulesFromSettings();
+                          await widget.settingsController.setAutoRefreshEnabled(val);
+                          await widget.appsController.resyncSchedulesFromSettings();
+                          await _refreshNotificationStatus();
                         },
                       ),
                       const Divider(height: 24),
@@ -85,8 +169,9 @@ class AutoRefreshScreen extends StatelessWidget {
                         ],
                         selected: {s.autoRefreshThresholdDays.clamp(1, 3)},
                         onSelectionChanged: (set) async {
-                          await settingsController.setThresholdDays(set.first);
-                          await appsController.resyncSchedulesFromSettings();
+                          await widget.settingsController.setThresholdDays(set.first);
+                          await widget.appsController.resyncSchedulesFromSettings();
+                          await _refreshNotificationStatus();
                         },
                       ),
                       const Divider(height: 24),
@@ -96,18 +181,90 @@ class AutoRefreshScreen extends StatelessWidget {
                           'Thông báo nhắc trước hạn',
                           style: TextStyle(fontWeight: FontWeight.w600),
                         ),
-                        subtitle: const Text(
-                          'Nhắc khi app còn 2 ngày và 12 giờ, hoặc khi chạy nền lỗi.',
-                        ),
+                        subtitle: Text(_notificationSubtitle(s.autoRefreshThresholdDays)),
                         value: s.notificationsEnabled,
                         onChanged: (val) async {
+                          await widget.settingsController.setNotificationsEnabled(val);
                           if (val) {
-                            await notifier.requestPermissions();
+                            await _requestAndResync();
+                          } else {
+                            await widget.appsController.resyncSchedulesFromSettings();
+                            await _refreshNotificationStatus();
                           }
-                          await settingsController.setNotificationsEnabled(val);
-                          await appsController.resyncSchedulesFromSettings();
                         },
                       ),
+                      if (s.notificationsEnabled && _permissionGranted == false) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          key: const Key('notification-permission-warning'),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: AppColors.amber.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: AppColors.amber.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.notifications_off_outlined,
+                                size: 18,
+                                color: AppColors.amber,
+                              ),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  'iOS chưa cấp quyền thông báo nên app không thể nhắc trước khi hết hạn.',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              TextButton(
+                                key: const Key('grant-notification-permission-button'),
+                                onPressed: _requestAndResync,
+                                child: const Text('Cấp quyền'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      if (s.notificationsEnabled && _permissionGranted == true) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          key: const Key('notification-status-row'),
+                          children: [
+                            const Icon(
+                              Icons.notifications_active_outlined,
+                              size: 16,
+                              color: AppColors.emerald,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Đã lên lịch $_pendingCount thông báo nhắc hạn',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              key: const Key('test-notification-button'),
+                              onPressed: () async {
+                                await widget.notifier.showImmediate(
+                                  id: 9099,
+                                  title: 'Thông báo IPA Auto Sign hoạt động',
+                                  body: 'Bạn sẽ nhận được cảnh báo trước khi chứng chỉ 7 ngày hết hạn.',
+                                );
+                              },
+                              child: const Text('Gửi thử'),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -149,9 +306,9 @@ class AutoRefreshScreen extends StatelessWidget {
                       SizedBox(
                         width: double.infinity,
                         child: OutlinedButton.icon(
-                          onPressed: appsController.isBusy
+                          onPressed: widget.appsController.isBusy
                               ? null
-                              : () => appsController.refreshAll(forceAll: false),
+                              : () => widget.appsController.refreshAll(forceAll: false),
                           icon: const Icon(Icons.play_arrow_rounded),
                           label: const Text('Chạy kiểm tra & gia hạn app sắp hết hạn'),
                         ),
@@ -197,7 +354,7 @@ class AutoRefreshScreen extends StatelessWidget {
                           children: [
                             const Expanded(
                               child: SelectableText(
-                                shortcutRefreshUrl,
+                                AutoRefreshScreen.shortcutRefreshUrl,
                                 style: TextStyle(
                                   fontFamily: 'Menlo',
                                   fontSize: 13,
@@ -209,11 +366,15 @@ class AutoRefreshScreen extends StatelessWidget {
                               tooltip: 'Sao chép URL Scheme',
                               onPressed: () {
                                 Clipboard.setData(
-                                  const ClipboardData(text: shortcutRefreshUrl),
+                                  const ClipboardData(
+                                    text: AutoRefreshScreen.shortcutRefreshUrl,
+                                  ),
                                 );
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(
-                                    content: Text('Đã sao chép $shortcutRefreshUrl'),
+                                    content: Text(
+                                      'Đã sao chép ${AutoRefreshScreen.shortcutRefreshUrl}',
+                                    ),
                                   ),
                                 );
                               },

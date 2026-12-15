@@ -94,6 +94,9 @@ class _IpaAutoSignAppState extends State<IpaAutoSignApp> {
   Future<void> _boot() async {
     await _notifier.initialize();
     await _settingsController.load();
+    if (_settingsController.settings.notificationsEnabled) {
+      await _notifier.requestPermissions();
+    }
     await _authController.loadSession();
     await _appsController.initialize();
     _nativeBridge.setBackgroundRefreshHandler((_) async {

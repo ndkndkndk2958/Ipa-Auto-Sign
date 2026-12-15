@@ -9,6 +9,7 @@ use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::ZlibEncoder;
 use plist::{Dictionary, Value};
+use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
@@ -122,6 +123,8 @@ pub fn parse_mobileprovision(bytes: &[u8]) -> Result<ProvisioningProfileInfo, St
         .and_then(Value::as_boolean)
         .unwrap_or(false);
 
+    let developer_cert_sha256 = extract_dev_cert_sha256s(&dict);
+
     Ok(ProvisioningProfileInfo {
         uuid,
         name,
@@ -137,7 +140,25 @@ pub fn parse_mobileprovision(bytes: &[u8]) -> Result<ProvisioningProfileInfo, St
         expires_at_epoch,
         provisioned_devices,
         provisions_all_devices,
+        developer_cert_sha256,
     })
+}
+
+fn extract_dev_cert_sha256s(dict: &Dictionary) -> Vec<String> {
+    let Some(certs) = dict.get("DeveloperCertificates").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in certs {
+        let Some(der_bytes) = item.as_data() else {
+            continue;
+        };
+        let digest = hex::encode(Sha256::digest(der_bytes));
+        if !out.contains(&digest) {
+            out.push(digest);
+        }
+    }
+    out
 }
 
 /// Extracts the `Entitlements` dictionary embedded inside a `.mobileprovision` CMS payload.
@@ -809,6 +830,8 @@ mod tests {
         assert_eq!(info.expires_at_epoch - info.created_at_epoch, 7 * 86_400);
         assert_eq!(info.provisioned_devices, vec!["00008110-000E102C1445401E"]);
         assert!(!info.provisions_all_devices);
+        assert_eq!(info.developer_cert_sha256.len(), 1);
+        assert_eq!(info.developer_cert_sha256[0].len(), 64);
 
         let entitlements =
             extract_mobileprovision_entitlements(&cms_wrapped).expect("valid entitlements");

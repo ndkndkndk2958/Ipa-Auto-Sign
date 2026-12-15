@@ -240,7 +240,8 @@ class AppsController extends ChangeNotifier {
         udid: _deviceStatus?.udid ?? _settings.settings.pairingUdid,
         pairingValid: true,
       );
-      _lastSuccess = 'Đã gia hạn ${updated.name} thành công (còn 7 ngày)';
+      final days = updated.remainingDaysCeil(now);
+      _lastSuccess = 'Đã gia hạn ${updated.name} thành công (còn $days ngày)';
       return updated;
     } on BackendException catch (e) {
       await _handleBackendFailure(e);
@@ -412,10 +413,12 @@ class AppsController extends ChangeNotifier {
 
   Future<void> _syncSchedules() async {
     final s = _settings.settings;
+    final current = now;
     await _notifier.syncExpiryReminders(
       apps: _apps,
       enabled: s.notificationsEnabled,
       thresholdDays: s.autoRefreshThresholdDays,
+      now: current,
     );
 
     if (!s.autoRefreshEnabled || _apps.isEmpty) {
@@ -426,7 +429,6 @@ class AppsController extends ChangeNotifier {
       return;
     }
 
-    final current = now;
     int earliestSecs = 6 * 3600;
     for (final app in _apps.where((a) => a.autoRefreshEnabled)) {
       final triggerAt = app.expiresAt.subtract(

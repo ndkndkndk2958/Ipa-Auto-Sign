@@ -311,7 +311,7 @@ pub async fn sync_expirations_from_device(
         }
     }
 
-    apps.sort_by_key(|a| a.expires_at_epoch);
+    apps.sort_by_key(|a| (!a.is_self_app, a.expires_at_epoch));
     layout.save_apps(&apps).map_err(CoreError::new)?;
     Ok(apps)
 }

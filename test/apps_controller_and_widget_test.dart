@@ -13,6 +13,8 @@ import 'package:ipa_auto_sign/features/apps/view/apps_screen.dart';
 import 'package:ipa_auto_sign/features/auth/controller/auth_controller.dart';
 import 'package:ipa_auto_sign/features/auth/model/auth_state.dart';
 import 'package:ipa_auto_sign/features/settings/controller/settings_controller.dart';
+import 'package:ipa_auto_sign/features/settings/view/auto_refresh_screen.dart';
+import 'package:ipa_auto_sign/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeSessionStore implements SessionStore {
@@ -75,12 +77,24 @@ class FakeNativeBridge implements NativeBridge {
 class FakeNotifier implements AppNotifier {
   int syncCalls = 0;
   int immediateCalls = 0;
+  int requestPermissionCalls = 0;
+  bool permissionGranted = true;
+  List<ScheduledExpiryReminder> lastScheduledReminders = const [];
 
   @override
   Future<void> initialize() async {}
 
   @override
-  Future<void> requestPermissions() async {}
+  Future<bool> requestPermissions() async {
+    requestPermissionCalls++;
+    return permissionGranted;
+  }
+
+  @override
+  Future<bool> arePermissionsGranted() async => permissionGranted;
+
+  @override
+  Future<int> pendingReminderCount() async => lastScheduledReminders.length;
 
   @override
   Future<void> showImmediate({
@@ -96,8 +110,16 @@ class FakeNotifier implements AppNotifier {
     required List<TrackedApp> apps,
     required bool enabled,
     required int thresholdDays,
+    DateTime? now,
   }) async {
     syncCalls++;
+    lastScheduledReminders = enabled
+        ? buildExpiryReminderSchedule(
+            apps: apps,
+            thresholdDays: thresholdDays,
+            now: now ?? DateTime.now(),
+          )
+        : const [];
   }
 }
 
@@ -657,6 +679,130 @@ void main() {
     expect(installed, isNotNull);
     expect(h.apps.apps.length, 1);
     expect(h.apps.lastError, isNull);
+
+    h.apps.dispose();
+    h.auth.dispose();
+    h.settings.dispose();
+    h.nativeBridge.dispose();
+  });
+
+  testWidgets('requests notification permissions on boot when enabled by default', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final backend = FakeSignerBackend(now: fixedNow);
+    final sessionStore = FakeSessionStore();
+    final nativeBridge = FakeNativeBridge();
+    final notifier = FakeNotifier();
+
+    await tester.pumpWidget(
+      IpaAutoSignApp(
+        backend: backend,
+        sessionStore: sessionStore,
+        nativeBridge: nativeBridge,
+        notifier: notifier,
+        getDataDir: () async => '/tmp/ipa_auto_sign_test',
+        nowProvider: () => fixedNow,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(notifier.requestPermissionCalls, 1);
+  });
+
+  testWidgets('AppsScreen displays expiry warning banner and triggers refresh', (
+    tester,
+  ) async {
+    final expiredApp = TrackedApp(
+      id: 'exp-app',
+      name: 'OldApp',
+      originalBundleId: 'com.example.old',
+      signedBundleId: 'com.example.old.TEAM1',
+      version: '1.0',
+      ipaPath: '/tmp/old.ipa',
+      signedAtEpoch: epochPlusDays(-8),
+      expiresAtEpoch: epochPlusDays(-1),
+      teamId: 'TEAM1',
+      autoRefreshEnabled: true,
+    );
+
+    final h = await createHarness(initialApps: [expiredApp]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: AppsScreen(
+          appsController: h.apps,
+          authController: h.auth,
+          settingsController: h.settings,
+          getDataDir: () async => '/tmp/ipa_auto_sign_test',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('expiry-warning-banner')), findsOneWidget);
+    expect(find.textContaining('đã hết hạn chữ ký'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('expiry-warning-refresh-button')));
+    await tester.pumpAndSettle();
+
+    expect(h.backend.refreshedAppIds, ['exp-app']);
+    expect(find.byKey(const Key('expiry-warning-banner')), findsNothing);
+
+    h.apps.dispose();
+    h.auth.dispose();
+    h.settings.dispose();
+    h.nativeBridge.dispose();
+  });
+
+  testWidgets('AutoRefreshScreen shows permission warning when denied and status when granted', (
+    tester,
+  ) async {
+    final app = TrackedApp(
+      id: 'app-7d',
+      name: 'Delta',
+      originalBundleId: 'com.example.delta',
+      signedBundleId: 'com.example.delta.TEAM1',
+      version: '1.0',
+      ipaPath: '/tmp/delta.ipa',
+      signedAtEpoch: epochPlusDays(0),
+      expiresAtEpoch: epochPlusDays(7),
+      teamId: 'TEAM1',
+      autoRefreshEnabled: true,
+    );
+
+    final h = await createHarness(initialApps: [app]);
+    h.notifier.permissionGranted = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(),
+        home: AutoRefreshScreen(
+          settingsController: h.settings,
+          appsController: h.apps,
+          notifier: h.notifier,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('notification-permission-warning')), findsOneWidget);
+    expect(find.byKey(const Key('notification-status-row')), findsNothing);
+
+    // Simulate user granting permission on tap
+    h.notifier.permissionGranted = true;
+    await tester.tap(find.byKey(const Key('grant-notification-permission-button')));
+    await tester.pumpAndSettle();
+
+    expect(h.notifier.requestPermissionCalls, 1);
+    expect(find.byKey(const Key('notification-permission-warning')), findsNothing);
+    expect(find.byKey(const Key('notification-status-row')), findsOneWidget);
+    expect(find.text('Đã lên lịch 5 thông báo nhắc hạn'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('test-notification-button')));
+    await tester.pumpAndSettle();
+    expect(h.notifier.immediateCalls, 1);
 
     h.apps.dispose();
     h.auth.dispose();

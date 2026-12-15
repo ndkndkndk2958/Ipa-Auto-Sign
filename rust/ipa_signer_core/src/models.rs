@@ -80,6 +80,8 @@ pub struct ProvisioningProfileInfo {
     pub provisioned_devices: Vec<String>,
     #[serde(default)]
     pub provisions_all_devices: bool,
+    #[serde(default)]
+    pub developer_cert_sha256: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
